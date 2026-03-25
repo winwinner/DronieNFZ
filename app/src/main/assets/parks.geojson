@@ -1,0 +1,23 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "name": "Yellowstone National Park (Approximate NFZ)"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [-111.15, 45.00],
+            [-109.80, 45.00],
+            [-109.80, 44.10],
+            [-111.15, 44.10],
+            [-111.15, 45.00]
+          ]
+        ]
+      }
+    }
+  ]
+}

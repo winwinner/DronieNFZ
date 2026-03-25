@@ -1,0 +1,19 @@
+# Build outputs
+/app/build/
+/.gradle/
+/gradle-8.4/
+
+# Android generated
+*.apk
+*.aab
+*.ap_
+*.dex
+local.properties
+
+# IDE
+/.idea/
+*.iml
+.DS_Store
+
+# Caches
+**/.cxx/
