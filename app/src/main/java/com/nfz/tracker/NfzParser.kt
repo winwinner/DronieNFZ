@@ -27,11 +27,37 @@ object NfzParser {
     var parksLoaded = false
     val polygonInfo = mutableMapOf<Polygon, ZoneInfo>()
 
+    /** API key for OpenAIP (openaip.net — free registration). Set from settings. */
+    var openAipApiKey: String = ""
+
     private val LAANC_TYPES = setOf("CLASS_B", "CLASS_C", "CLASS_D", "CLASS_E2")
 
     data class FetchResult(val polygons: List<Polygon>?, val errorCode: Int)
 
+    fun reset() {
+        loadedIds.clear()
+        parksLoaded = false
+        polygonInfo.clear()
+    }
+
+    // ── Public entry point — routes by region ─────────────────────────────────
+
     suspend fun fetchNfzForBoundingBox(
+        context: Context, mapView: MapView,
+        lonMin: Double, latMin: Double, lonMax: Double, latMax: Double,
+        enabledFilters: Set<String>,
+        filterColors: Map<String, Int>,
+        region: AppRegion = AppRegion.USA
+    ): String = when (region) {
+        AppRegion.USA       -> fetchNfzFaa(context, mapView, lonMin, latMin, lonMax, latMax, enabledFilters, filterColors)
+        AppRegion.EUROPE    -> fetchNfzOpenAip(context, mapView, lonMin, latMin, lonMax, latMax, enabledFilters, filterColors, null)
+        AppRegion.UK        -> fetchNfzOpenAip(context, mapView, lonMin, latMin, lonMax, latMax, enabledFilters, filterColors, "GB")
+        AppRegion.AUSTRALIA -> fetchNfzOpenAip(context, mapView, lonMin, latMin, lonMax, latMax, enabledFilters, filterColors, "AU")
+    }
+
+    // ── FAA (USA) ─────────────────────────────────────────────────────────────
+
+    private suspend fun fetchNfzFaa(
         context: Context, mapView: MapView,
         lonMin: Double, latMin: Double, lonMax: Double, latMax: Double,
         enabledFilters: Set<String>,
@@ -45,8 +71,7 @@ object NfzParser {
                 val fetchAirspace = enabledFilters.any { it.startsWith("CLASS") || it == "MODE C" }
                 val airportsDef = if (fetchAirspace) async {
                     fetchLayer(
-                        context,
-                        mapView,
+                        context, mapView,
                         "https://services6.arcgis.com/ssFJjBXIUyZDrSYZ/arcgis/rest/services/Class_Airspace/FeatureServer/0/query?geometry=$geometry&geometryType=esriGeometryEnvelope&inSR=4326&spatialRel=esriSpatialRelIntersects&outFields=OBJECTID,NAME,LOCAL_TYPE,LOWER_VAL,UPPER_VAL,LOWER_UOM,UPPER_UOM&f=geojson",
                         Color.argb(120, 255, 50, 50), Color.argb(255, 255, 0, 0),
                         enabledFilters, "AIRSPACE", filterColors,
@@ -57,8 +82,7 @@ object NfzParser {
                 val fetchSua = enabledFilters.contains("MILITARY_SUA")
                 val suaDef = if (fetchSua) async {
                     fetchLayer(
-                        context,
-                        mapView,
+                        context, mapView,
                         "https://services6.arcgis.com/ssFJjBXIUyZDrSYZ/arcgis/rest/services/Special_Use_Airspace/FeatureServer/0/query?geometry=$geometry&geometryType=esriGeometryEnvelope&inSR=4326&spatialRel=esriSpatialRelIntersects&outFields=OBJECTID,NAME,TYPE_CODE,TIME_CODE&f=geojson",
                         Color.argb(130, 200, 0, 200), Color.argb(255, 150, 0, 150),
                         enabledFilters, "SUA", filterColors,
@@ -98,22 +122,181 @@ object NfzParser {
                 return@withContext "В этой области нет новых зон"
 
             } catch (e: Exception) {
-                Log.e("NFZTracker", "API Error", e)
+                Log.e("NFZTracker", "FAA API Error", e)
                 return@withContext "Ошибка сети: ${e.localizedMessage}"
             }
         }
     }
 
+    // ── OpenAIP (Europe / UK / Australia) ─────────────────────────────────────
+    // Register for a free API key at: https://www.openaip.net
+    // Paste it in the app Settings → OpenAIP API Key
+
+    private suspend fun fetchNfzOpenAip(
+        context: Context, mapView: MapView,
+        lonMin: Double, latMin: Double, lonMax: Double, latMax: Double,
+        enabledFilters: Set<String>,
+        filterColors: Map<String, Int>,
+        countryCode: String?
+    ): String = withContext(Dispatchers.IO) {
+        if (openAipApiKey.isBlank()) {
+            return@withContext "Нет ключа OpenAIP. Добавьте в Настройках."
+        }
+        try {
+            val cacheKey = "nfz_openaip${if (countryCode != null) "_$countryCode" else ""}_last.json"
+            var urlStr = "https://api.core.openaip.net/api/airspaces" +
+                    "?bbox=$lonMin,$latMin,$lonMax,$latMax&limit=300"
+            if (countryCode != null) urlStr += "&country=$countryCode"
+
+            val url = URL(urlStr)
+            val connection = url.openConnection() as HttpURLConnection
+            connection.setRequestProperty("User-Agent", "NFZTracker/1.0")
+            connection.setRequestProperty("x-openaip-api-key", openAipApiKey)
+            connection.setRequestProperty("Accept", "application/json")
+            connection.connectTimeout = 8000
+            connection.readTimeout = 15000
+
+            val jsonStr = when (val code = connection.responseCode) {
+                200 -> {
+                    val text = connection.inputStream.bufferedReader().use { it.readText() }
+                    saveCacheFile(context, cacheKey, text)
+                    text
+                }
+                401 -> return@withContext "Неверный ключ OpenAIP (401)."
+                429 -> return@withContext "Лимит OpenAIP (429). Подождите."
+                else -> {
+                    Log.w("NFZTracker", "OpenAIP HTTP $code — trying cache")
+                    loadCacheFile(context, cacheKey)
+                        ?: return@withContext "HTTP $code, кэш недоступен."
+                }
+            }
+
+            val jsonObject = JSONObject(jsonStr)
+            val polygons = parseOpenAipFeatures(mapView, jsonObject, enabledFilters, filterColors)
+
+            if (polygons.isNotEmpty()) {
+                withContext(Dispatchers.Main) {
+                    mapView.overlays.addAll(polygons)
+                    mapView.invalidate()
+                }
+            }
+            "Загружено: ${polygons.size} новых зон"
+        } catch (e: Exception) {
+            Log.e("NFZTracker", "OpenAIP Error", e)
+            "Ошибка сети: ${e.localizedMessage}"
+        }
+    }
+
+    private fun parseOpenAipFeatures(
+        mapView: MapView,
+        jsonObject: JSONObject,
+        enabledFilters: Set<String>,
+        filterColors: Map<String, Int>
+    ): List<Polygon> {
+        val newPolygons = mutableListOf<Polygon>()
+        val items = jsonObject.optJSONArray("items") ?: return newPolygons
+
+        for (i in 0 until items.length()) {
+            val item = items.getJSONObject(i)
+            val id = item.optString("_id")
+            if (id.isNotEmpty() && loadedIds.contains(id)) continue
+
+            val typeInt = item.optInt("type", -1)
+            val mappedType = RegionConfigs.OPENAIP_TYPE_MAP[typeInt] ?: "OTHER"
+            // Check if this zone type (or OTHER as fallback) is in enabled filters
+            val effectiveType = when {
+                enabledFilters.contains(mappedType) -> mappedType
+                enabledFilters.contains("OTHER")    -> "OTHER"
+                else                                -> continue
+            }
+
+            val name = item.optString("name", "NFZ")
+            val lowerAlt = formatOpenAipAlt(item.optJSONObject("lowerLimit"))
+            val upperAlt = formatOpenAipAlt(item.optJSONObject("upperLimit"))
+
+            val color = filterColors[effectiveType] ?: Color.argb(120, 200, 50, 50)
+            val strokeColor = Color.argb(255, Color.red(color), Color.green(color), Color.blue(color))
+            val zoneInfo = ZoneInfo(zoneType = effectiveType, lowerAlt = lowerAlt, upperAlt = upperAlt)
+
+            val geometry = item.optJSONObject("geometry") ?: continue
+            val geomType = geometry.optString("type")
+            val coords = geometry.optJSONArray("coordinates") ?: continue
+
+            if (geomType == "Polygon") {
+                val ring = coords.getJSONArray(0)
+                val geoPoints = mutableListOf<GeoPoint>()
+                for (j in 0 until ring.length()) {
+                    val pt = ring.getJSONArray(j)
+                    geoPoints.add(GeoPoint(pt.getDouble(1), pt.getDouble(0)))
+                }
+                val polygon = Polygon(mapView).apply {
+                    points = geoPoints
+                    fillPaint.color = color
+                    outlinePaint.color = strokeColor
+                    outlinePaint.strokeWidth = 8f
+                    title = name
+                }
+                newPolygons.add(polygon)
+                polygonInfo[polygon] = zoneInfo
+                if (id.isNotEmpty()) loadedIds.add(id)
+
+            } else if (geomType == "MultiPolygon") {
+                for (p in 0 until coords.length()) {
+                    val ring = coords.getJSONArray(p).getJSONArray(0)
+                    val geoPoints = mutableListOf<GeoPoint>()
+                    for (j in 0 until ring.length()) {
+                        val pt = ring.getJSONArray(j)
+                        geoPoints.add(GeoPoint(pt.getDouble(1), pt.getDouble(0)))
+                    }
+                    val polygon = Polygon(mapView).apply {
+                        points = geoPoints
+                        fillPaint.color = color
+                        outlinePaint.color = strokeColor
+                        outlinePaint.strokeWidth = 8f
+                        title = name
+                    }
+                    newPolygons.add(polygon)
+                    polygonInfo[polygon] = zoneInfo
+                }
+                if (id.isNotEmpty()) loadedIds.add(id)
+            }
+        }
+        return newPolygons
+    }
+
+    /**
+     * OpenAIP altitude object:
+     *   unit: 0=m, 1=ft, 6=FL
+     *   referenceDatum: 1=GND(SFC), 2=MSL, 3=STD
+     */
+    private fun formatOpenAipAlt(limit: JSONObject?): String {
+        if (limit == null) return "UNL"
+        val value = limit.optInt("value", 0)
+        val unit = limit.optInt("unit", 1)
+        val referenceDatum = limit.optInt("referenceDatum", 1)
+        if (referenceDatum == 1 && value == 0) return "SFC"
+        return when (unit) {
+            0    -> "${value} m"
+            1    -> "${Math.round(value * 0.3048)} m"
+            6    -> "FL${value}"
+            else -> "${value}"
+        }
+    }
+
+    // ── Altitude formatting (FAA) ──────────────────────────────────────────────
+
     fun formatAltitude(value: Double?, uom: String?): String {
         if (value == null) return "UNL"
         val v = value.toInt()
         return when (uom?.uppercase()) {
-            "FT" -> "${v} ft"
-            "FL" -> "FL${v}"
-            "M" -> "${v} m"
-            else -> if (v == 0) "SFC" else "${v} ft"
+            "FT"  -> "${Math.round(v * 0.3048)} m"
+            "FL"  -> "FL${v}"
+            "M"   -> "${v} m"
+            else  -> if (v == 0) "SFC" else "${Math.round(v * 0.3048)} m"
         }
     }
+
+    // ── Cache helpers ──────────────────────────────────────────────────────────
 
     private fun saveCacheFile(context: Context, cacheKey: String, data: String) {
         try {
@@ -133,14 +316,13 @@ object NfzParser {
         }
     }
 
+    // ── FAA layer fetch ────────────────────────────────────────────────────────
+
     private fun fetchLayer(
-        context: Context,
-        mapView: MapView,
+        context: Context, mapView: MapView,
         urlString: String,
-        fillColor: Int,
-        strokeColor: Int,
-        enabledFilters: Set<String>,
-        layerType: String,
+        fillColor: Int, strokeColor: Int,
+        enabledFilters: Set<String>, layerType: String,
         filterColors: Map<String, Int> = emptyMap(),
         cacheKey: String = ""
     ): FetchResult {
@@ -159,13 +341,11 @@ object NfzParser {
                 FetchResult(polygons, 200)
             } else {
                 val errorCode = connection.responseCode
-                // Try cache on error
                 if (cacheKey.isNotEmpty()) {
                     val cached = loadCacheFile(context, cacheKey)
                     if (cached != null) {
                         Log.i("NFZTracker", "Using cache for $cacheKey after HTTP $errorCode")
-                        val jsonObject = JSONObject(cached)
-                        val polygons = parseFeatures(mapView, jsonObject, fillColor, strokeColor, enabledFilters, layerType, filterColors)
+                        val polygons = parseFeatures(mapView, JSONObject(cached), fillColor, strokeColor, enabledFilters, layerType, filterColors)
                         return FetchResult(polygons, 200)
                     }
                 }
@@ -173,14 +353,11 @@ object NfzParser {
             }
         } catch (e: Exception) {
             Log.e("NFZTracker", "Err $urlString", e)
-            // Try cache on network exception
             if (cacheKey.isNotEmpty()) {
                 val cached = loadCacheFile(context, cacheKey)
                 if (cached != null) {
                     return try {
-                        Log.i("NFZTracker", "Using cache for $cacheKey after network error")
-                        val jsonObject = JSONObject(cached)
-                        val polygons = parseFeatures(mapView, jsonObject, fillColor, strokeColor, enabledFilters, layerType, filterColors)
+                        val polygons = parseFeatures(mapView, JSONObject(cached), fillColor, strokeColor, enabledFilters, layerType, filterColors)
                         FetchResult(polygons, 200)
                     } catch (ex: Exception) {
                         FetchResult(null, -1)

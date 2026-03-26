@@ -1,0 +1,35 @@
+{
+  "permissions": {
+    "allow": ["Bash(*)"],
+    "deny": [
+      "Bash(sudo:*)",
+      "Bash(su:*)",
+      "Bash(rm -rf /*)",
+      "Bash(rm -rf ~*)",
+      "Bash(rm -rf /*)",
+      "Bash(mkfs*)",
+      "Bash(format*)",
+      "Bash(fdisk*)",
+      "Bash(dd if=*)",
+      "Bash(shutdown*)",
+      "Bash(reboot*)",
+      "Bash(halt*)",
+      "Bash(poweroff*)",
+      "Bash(reg add*)",
+      "Bash(reg delete*)",
+      "Bash(regedit*)",
+      "Bash(net user*)",
+      "Bash(net localgroup*)",
+      "Bash(cipher /w*)",
+      "Bash(sfc /scannow*)",
+      "Bash(bcdedit*)",
+      "Bash(diskpart*)",
+      "Bash(del /f /s /q C:\\*)",
+      "Bash(rd /s /q C:\\*)",
+      "Bash(curl * | bash*)",
+      "Bash(wget * | bash*)",
+      "Bash(curl * | sh*)",
+      "Bash(wget * | sh*)"
+    ]
+  }
+}

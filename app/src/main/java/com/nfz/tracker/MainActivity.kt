@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -111,43 +112,40 @@ private const val RADIUS_5KM_DEG = 0.045
 private const val PREFS_NAME = "nfz_prefs"
 private const val KEY_FILTERS = "enabled_filters"
 private const val KEY_COLORS = "filter_colors"
+private const val KEY_REGION = "selected_region"
+private const val KEY_OPENAIP = "openaip_api_key"
 
 data class NominatimSuggestion(val displayName: String, val lat: Double, val lon: Double)
 
-val ZONE_RESTRICTIONS = mapOf(
-    "CLASS_A" to "⛔ Запрещено. Только IFR-полёты на 18,000+ футов. Дроны не допускаются.",
-    "CLASS_B" to "⚠️ Требуется авторизация FAA/LAANC. Лимит высоты — сетка вплоть до 0 фут у ВПП.",
-    "CLASS_C" to "⚠️ Требуется авторизация FAA/LAANC. Действует лимит высоты.",
-    "CLASS_D" to "⚠️ Требуется авторизация FAA/LAANC. Действует лимит высоты.",
-    "CLASS_E" to "✅ Дрон разрешён до 400 футов AGL в Class G под этой зоной — без авторизации.",
-    "CLASS_E2" to "⚠️ Поверхностная зона Class E. Требуется авторизация LAANC для взлёта.",
-    "CLASS_E3" to "✅ Дрон разрешён до 400 футов AGL в Class G под зоной.",
-    "CLASS_E4" to "✅ Дрон разрешён до 400 футов AGL в Class G под зоной.",
-    "CLASS_E5" to "✅ Дрон разрешён ниже 700 футов AGL без авторизации (Class G).",
-    "CLASS_E6" to "✅ Дрон разрешён ниже 1200 футов AGL без авторизации (Class G).",
-    "MODE C" to "ℹ️ Зона транспондера Mode C. Ограничений для дронов нет, но проверьте соседние зоны.",
-    "MILITARY_SUA" to "⛔/⚠️ Военная/специальная зона. Prohibited — запрещено. Restricted — в активные часы. MOA/Warning — на свой риск.",
-    "PARKS" to "⛔ Взлёт и посадка в нацпарках США категорически запрещены (FAA + NPS)."
-)
-
 // ───── Сохранение/загрузка настроек ─────
 
-fun saveSettings(context: Context, filters: Set<String>, colors: Map<String, Int>) {
+fun saveRegion(context: Context, region: AppRegion) {
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+        .putString(KEY_REGION, region.name).apply()
+}
+
+fun loadSavedRegion(context: Context): AppRegion {
+    val name = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .getString(KEY_REGION, AppRegion.USA.name) ?: AppRegion.USA.name
+    return try { AppRegion.valueOf(name) } catch (e: Exception) { AppRegion.USA }
+}
+
+fun saveSettings(context: Context, region: AppRegion, filters: Set<String>, colors: Map<String, Int>) {
     val colorsJson = JSONObject()
     colors.forEach { (k, v) -> colorsJson.put(k, v) }
     context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
-        .putStringSet(KEY_FILTERS, filters)
-        .putString(KEY_COLORS, colorsJson.toString())
+        .putStringSet("${region.prefsKey}_$KEY_FILTERS", filters)
+        .putString("${region.prefsKey}_$KEY_COLORS", colorsJson.toString())
         .apply()
 }
 
-fun loadSavedFilters(context: Context, default: Set<String>): Set<String> =
+fun loadSavedFilters(context: Context, region: AppRegion, default: Set<String>): Set<String> =
     context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        .getStringSet(KEY_FILTERS, default) ?: default
+        .getStringSet("${region.prefsKey}_$KEY_FILTERS", default) ?: default
 
-fun loadSavedColors(context: Context, default: Map<String, Int>): Map<String, Int> {
+fun loadSavedColors(context: Context, region: AppRegion, default: Map<String, Int>): Map<String, Int> {
     val json = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        .getString(KEY_COLORS, null) ?: return default
+        .getString("${region.prefsKey}_$KEY_COLORS", null) ?: return default
     return try {
         val obj = JSONObject(json)
         val result = default.toMutableMap()
@@ -181,59 +179,40 @@ fun MapScreen() {
     var takeoffPoint by remember { mutableStateOf<GeoPoint?>(null) }
     var takeoffMarkerRef by remember { mutableStateOf<Marker?>(null) }
 
-    val allPossibleFilters = remember {
-        mapOf(
-            "CLASS_A" to "Class A (Только IFR)",
-            "CLASS_B" to "Class B (Крупные аэропорты)",
-            "CLASS_C" to "Class C (Регион. аэропорты)",
-            "CLASS_D" to "Class D (Местные аэропорты)",
-            "CLASS_E" to "Class E (Контроль в воздухе)",
-            "CLASS_E2" to "Class E2 (До поверхности)",
-            "CLASS_E3" to "Class E3 (Расширение)",
-            "CLASS_E4" to "Class E4 (Расширение)",
-            "CLASS_E5" to "Class E5 (От 700 футов)",
-            "CLASS_E6" to "Class E6 (От 1200 футов)",
-            "MODE C" to "Mode C Veil (Нужен транспондер)",
-            "MILITARY_SUA" to "Military / SUA (Спецзоны)",
-            "PARKS" to "National Parks (Полеты запрещены)"
-        )
+    // ── Регион и конфиг ──────────────────────────────────────────────────────
+    var selectedRegion by remember { mutableStateOf(loadSavedRegion(context)) }
+    val regionConfig = remember(selectedRegion) { RegionConfigs.forRegion(selectedRegion) }
+    val allPossibleFilters = remember(selectedRegion) { regionConfig.availableFilters }
+    val defaultColors = remember(selectedRegion) {
+        regionConfig.defaultFilterColors(regionConfig.availableFilters.keys)
     }
-
-    val predefinedColors = remember {
-        listOf(
-            android.graphics.Color.argb(120, 255, 50, 50),
-            android.graphics.Color.argb(120, 50, 50, 255),
-            android.graphics.Color.argb(120, 50, 255, 50),
-            android.graphics.Color.argb(120, 255, 165, 0),
-            android.graphics.Color.argb(120, 150, 50, 255)
-        )
+    var enabledFilters by remember(selectedRegion) {
+        mutableStateOf(loadSavedFilters(context, selectedRegion, regionConfig.defaultFilters))
     }
-
-    val defaultColors = remember(predefinedColors) {
-        allPossibleFilters.keys.associateWith { key ->
-            when {
-                key.contains("CLASS") -> predefinedColors[0]
-                key == "MILITARY_SUA" -> predefinedColors[4]
-                key == "PARKS" -> predefinedColors[3]
-                else -> predefinedColors[1]
-            }
-        }
-    }
-
-    // Состояния загружаются из SharedPreferences
-    var enabledFilters by remember {
-        mutableStateOf(loadSavedFilters(context, setOf("CLASS_B", "CLASS_C", "CLASS_D", "CLASS_E2", "CLASS_E", "PARKS")))
-    }
-    var filterColors by remember {
-        mutableStateOf(loadSavedColors(context, defaultColors))
+    var filterColors by remember(selectedRegion) {
+        mutableStateOf(loadSavedColors(context, selectedRegion, defaultColors))
     }
 
     var showFilterDialog by remember { mutableStateOf(false) }
     var showHelpDialog by remember { mutableStateOf(false) }
+    var showSettingsDialog by remember { mutableStateOf(false) }
     var showZonesDialog by remember { mutableStateOf(false) }
     var colorPickerTarget by remember { mutableStateOf<String?>(null) }
     var currentZones by remember { mutableStateOf(listOf<Pair<String, ZoneInfo>>()) }
     var zonesNoMap by remember { mutableStateOf(false) }
+
+    // Загрузка ключа OpenAIP при старте
+    LaunchedEffect(Unit) {
+        NfzParser.openAipApiKey = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_OPENAIP, "") ?: ""
+    }
+
+    // Сброс карты при смене региона
+    LaunchedEffect(selectedRegion) {
+        mapViewRef?.overlays?.removeAll { it is Polygon }
+        NfzParser.reset()
+        previousBboxHash = ""
+    }
 
     // Автодополнение: дебаунс 500 мс
     LaunchedEffect(searchQuery) {
@@ -250,8 +229,8 @@ fun MapScreen() {
         }
     }
 
-    // Периодическое обновление зон FAA
-    LaunchedEffect(mapViewRef) {
+    // Периодическое обновление зон
+    LaunchedEffect(mapViewRef, selectedRegion) {
         val mv = mapViewRef ?: return@LaunchedEffect
         while (isActive) {
             delay(4000)
@@ -267,13 +246,13 @@ fun MapScreen() {
                     )
                     if (currentHash != previousBboxHash) {
                         previousBboxHash = currentHash
-                        apiStatus = "FAA: Скачивание зон..."
+                        apiStatus = "${selectedRegion.apiLabel}: Загрузка зон..."
                         val result = NfzParser.fetchNfzForBoundingBox(
                             context, mv,
                             bbox.lonWest, bbox.latSouth, bbox.lonEast, bbox.latNorth,
-                            enabledFilters, filterColors
+                            enabledFilters, filterColors, selectedRegion
                         )
-                        apiStatus = "FAA: $result"
+                        apiStatus = "${selectedRegion.apiLabel}: $result"
                     }
                 }
             }
@@ -399,6 +378,9 @@ fun MapScreen() {
                             }
                             IconButton(onClick = { showHelpDialog = true }) {
                                 Icon(Icons.Default.Info, contentDescription = "Справка")
+                            }
+                            IconButton(onClick = { showSettingsDialog = true }) {
+                                Icon(Icons.Default.Settings, contentDescription = "Настройки")
                             }
                         }
                     }
@@ -549,7 +531,7 @@ fun MapScreen() {
                         else
                             "Центр карты: %.5f, %.5f".format(checkPoint.latitude, checkPoint.longitude)
 
-                        val pdfFile = buildNfzPdf(context, checkPoint, zones, takeoffPoint != null)
+                        val pdfFile = buildNfzPdf(context, checkPoint, zones, takeoffPoint != null, regionConfig)
                         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", pdfFile)
                         val shareIntent = Intent(Intent.ACTION_SEND).apply {
                             type = "application/pdf"
@@ -646,7 +628,7 @@ fun MapScreen() {
                         )
                         Spacer(Modifier.height(10.dp))
                         currentZones.forEach { (name, info) ->
-                            val restriction = ZONE_RESTRICTIONS[info.zoneType] ?: "Тип: ${info.zoneType}"
+                            val restriction = regionConfig.zoneRestrictions[info.zoneType] ?: "Тип: ${info.zoneType}"
                             Card(
                                 modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
                                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
@@ -719,7 +701,7 @@ fun MapScreen() {
                                 modifier = Modifier
                                     .size(28.dp)
                                     .background(
-                                        Color(tempColors[key] ?: predefinedColors[0]),
+                                        Color(tempColors[key] ?: defaultColors[key] ?: android.graphics.Color.argb(120, 255, 50, 50)),
                                         shape = androidx.compose.foundation.shape.CircleShape
                                     )
                                     .clickable { colorPickerTarget = key }
@@ -737,7 +719,7 @@ fun MapScreen() {
                     // Всегда сохраняем без условий — чтобы цвета точно применялись
                     enabledFilters = tempFilters
                     filterColors = tempColors
-                    saveSettings(context, tempFilters, tempColors)
+                    saveSettings(context, selectedRegion, tempFilters, tempColors)
                     mapViewRef?.overlays?.removeAll { it is Polygon }
                     NfzParser.loadedIds.clear()
                     NfzParser.parksLoaded = false
@@ -784,16 +766,118 @@ fun MapScreen() {
             title = { Text("Справка / Drone Flight Rules") },
             text = {
                 Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                    Text("🇷🇺 FAA Part 107 (США):", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.height(8.dp))
-                    Text("- Class A: 18,000+ футов. Дроны ЗАПРЕЩЕНЫ.\n- Class B, C, D: Только с авторизацией LAANC. Лимиты до 0 футов у ВПП.\n- Class E2: LAANC обязателен.\n- Class E, E3-E6: Летать в Class G под зоной — до 400 футов без разрешений.\n- Нацпарки: Взлёт/посадка ЗАПРЕЩЕНЫ.\n- Military/SUA: Prohibited — запрещено, Restricted — в активные часы, MOA — на свой риск.")
-                    Divider(Modifier.padding(vertical = 12.dp))
-                    Text("🇺🇸 FAA Part 107:", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
+                    Text("🇺🇸 FAA Part 107 (USA):", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
                     Spacer(Modifier.height(8.dp))
                     Text("- Class A: 18,000+ ft. PROHIBITED.\n- Class B, C, D: LAANC required. Altitude grids apply.\n- Class E2: LAANC required.\n- Class E, E3-E6: Fly in Class G below — up to 400 ft AGL.\n- National Parks: PROHIBITED.\n- Military/SUA: Prohibited — no-fly, Restricted — active hours, MOA — caution.")
+                    Divider(Modifier.padding(vertical = 12.dp))
+                    Text("🇪🇺 EASA (Europe) / 🇬🇧 CAA (UK):", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
+                    Spacer(Modifier.height(8.dp))
+                    Text("- Prohibited / Restricted: No flight without explicit authorization.\n- CTR / ATZ: Airport control zones — contact ATC.\n- TMA: Terminal area — authorization required.\n- MATZ: Military zone — authorization required.\n- TMZ/RMZ: Transponder/radio mandatory.")
+                    Divider(Modifier.padding(vertical = 12.dp))
+                    Text("🇦🇺 CASA (Australia):", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
+                    Spacer(Modifier.height(8.dp))
+                    Text("- Prohibited / Restricted: No flight.\n- CTR / ATZ: Contact airservices Australia.\n- Fly below 120m AGL in uncontrolled airspace.\n- Must register drone > 250g.")
                 }
             },
             confirmButton = { TextButton(onClick = { showHelpDialog = false }) { Text("Понятно / Got it") } }
+        )
+    }
+
+    // ───── Настройки ─────
+    if (showSettingsDialog) {
+        var tempRegion by remember { mutableStateOf(selectedRegion) }
+        var tempApiKey by remember {
+            mutableStateOf(
+                context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .getString(KEY_OPENAIP, "") ?: ""
+            )
+        }
+        AlertDialog(
+            onDismissRequest = { showSettingsDialog = false },
+            title = { Text("Настройки") },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(
+                        "Регион / Country",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    AppRegion.entries.forEach { region ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { tempRegion = region }
+                                .background(
+                                    if (tempRegion == region)
+                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f)
+                                    else
+                                        MaterialTheme.colorScheme.surface,
+                                    shape = MaterialTheme.shapes.small
+                                )
+                                .padding(vertical = 4.dp, horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = tempRegion == region,
+                                onClick = { tempRegion = region }
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Column {
+                                Text(
+                                    "${region.flag}  ${region.displayName}",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = if (tempRegion == region) FontWeight.Bold else FontWeight.Normal
+                                )
+                                Text(
+                                    region.apiLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(4.dp))
+                    }
+
+                    if (tempRegion != AppRegion.USA) {
+                        Divider(Modifier.padding(vertical = 12.dp))
+                        Text(
+                            "OpenAIP API Key",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        OutlinedTextField(
+                            value = tempApiKey,
+                            onValueChange = { tempApiKey = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            placeholder = { Text("Вставьте ключ...") },
+                            singleLine = true,
+                            label = { Text("API Key") }
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "Бесплатный ключ на openaip.net",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    saveRegion(context, tempRegion)
+                    val trimmedKey = tempApiKey.trim()
+                    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                        .putString(KEY_OPENAIP, trimmedKey).apply()
+                    NfzParser.openAipApiKey = trimmedKey
+                    selectedRegion = tempRegion
+                    showSettingsDialog = false
+                }) { Text("Применить") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSettingsDialog = false }) { Text("Отмена") }
+            }
         )
     }
 }
@@ -907,7 +991,8 @@ fun buildNfzPdf(
     context: Context,
     checkPoint: GeoPoint?,
     zones: List<Pair<String, ZoneInfo>>,
-    isTakeoffPoint: Boolean
+    isTakeoffPoint: Boolean,
+    regionConfig: RegionConfig = RegionConfigs.USA
 ): File {
     fun String.clean() = replace(Regex("[^\\p{L}\\p{N}\\p{P}\\p{Zs}./:\\-]"), " ").trim()
 
@@ -925,35 +1010,35 @@ fun buildNfzPdf(
 
     var y = 52f
 
-    // Заголовок
+    // Header
     bold.textSize = 19f; cv.drawText("NFZ Tracker", margin, y, bold); y += 22f
-    gray.textSize = 10f; cv.drawText("Otchet vozdushnogo prostranstva (FAA, USA)", margin, y, gray); y += 8f
+    gray.textSize = 10f; cv.drawText("Airspace Status Report (${regionConfig.region.apiLabel}, ${regionConfig.region.displayName})", margin, y, gray); y += 8f
     cv.drawLine(margin, y, W - margin, y, line); y += 16f
 
-    // Мета
+    // Meta
     body.textSize = 11f
-    val dateStr = SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault()).format(Date())
-    cv.drawText("Data: $dateStr", margin, y, body); y += 15f
+    val dateStr = SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.US).format(Date())
+    cv.drawText("Date: $dateStr", margin, y, body); y += 15f
     checkPoint?.let {
-        val label = if (isTakeoffPoint) "Tochka vzlyota" else "Centr karty"
+        val label = if (isTakeoffPoint) "Takeoff Point" else "Map Center"
         cv.drawText("$label: ${"%.5f".format(it.latitude)}, ${"%.5f".format(it.longitude)}", margin, y, body); y += 15f
     }
-    bold.textSize = 11f; cv.drawText("Zon naideno: ${zones.size}", margin, y, bold); y += 8f
+    bold.textSize = 11f; cv.drawText("Zones found: ${zones.size}", margin, y, bold); y += 8f
     cv.drawLine(margin, y, W - margin, y, line); y += 18f
 
     if (zones.isEmpty()) {
-        blue.textSize = 13f; cv.drawText("Otkrytoe nebo (Class G)", margin, y, blue); y += 16f
-        body.textSize = 11f; cv.drawText("Polety do 400 fut AGL razresheny bez avtorizatsii.", margin, y, body)
+        blue.textSize = 13f; cv.drawText("Open Sky (Class G)", margin, y, blue); y += 16f
+        body.textSize = 11f; cv.drawText("Flights up to 400 ft AGL permitted without authorization.", margin, y, body)
     } else {
         zones.forEachIndexed { idx, (name, info) ->
             if (y > 760f) return@forEachIndexed
             bold.textSize = 12f; cv.drawText("${idx + 1}. ${name.clean().take(60)}", margin, y, bold); y += 15f
             body.textSize = 10f
-            cv.drawText("  Tip: ${info.zoneType}", margin, y, body); y += 13f
-            cv.drawText("  Vysota: ${info.lowerAlt} -- ${info.upperAlt}", margin, y, body); y += 13f
-            if (info.laanc) { blue.textSize = 10f; cv.drawText("  LAANC: avtorizatsiya dostupna", margin, y, blue); y += 13f }
-            if (info.schedule.isNotEmpty()) { gray.textSize = 10f; cv.drawText("  Raspisanie: ${info.schedule.clean()}", margin, y, gray); y += 13f }
-            ZONE_RESTRICTIONS[info.zoneType]?.clean()?.let { r ->
+            cv.drawText("  Type: ${info.zoneType}", margin, y, body); y += 13f
+            cv.drawText("  Altitude: ${info.lowerAlt} -- ${info.upperAlt}", margin, y, body); y += 13f
+            if (info.laanc) { blue.textSize = 10f; cv.drawText("  LAANC: authorization available", margin, y, blue); y += 13f }
+            if (info.schedule.isNotEmpty()) { gray.textSize = 10f; cv.drawText("  Schedule: ${info.schedule.clean()}", margin, y, gray); y += 13f }
+            regionConfig.zoneRestrictionsEn[info.zoneType]?.let { r ->
                 gray.textSize = 9f
                 cv.drawText("  ${r.take(75)}", margin, y, gray); y += 11f
                 if (r.length > 75) { cv.drawText("  ${r.drop(75).take(75)}", margin, y, gray); y += 11f }
@@ -962,9 +1047,10 @@ fun buildNfzPdf(
         }
     }
 
-    // Подвал
+    // Footer
     cv.drawLine(margin, 820f, W - margin, 820f, line)
-    gray.textSize = 8f; cv.drawText("Dannye: FAA ArcGIS. Vsegda proveryaite NOTAMs pered poletom.", margin, 834f, gray)
+    val dataSource = if (regionConfig.region == AppRegion.USA) "FAA ArcGIS" else "OpenAIP (openaip.net)"
+    gray.textSize = 8f; cv.drawText("Data: $dataSource. Always verify NOTAMs before flight.", margin, 834f, gray)
 
     doc.finishPage(page)
     val file = File(context.cacheDir, "nfz_report.pdf")
