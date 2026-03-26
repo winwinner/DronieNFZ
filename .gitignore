@@ -4,7 +4,6 @@
 /gradle-8.4/
 
 # Android generated
-*.apk
 *.aab
 *.ap_
 *.dex
@@ -17,3 +16,13 @@ local.properties
 
 # Caches
 **/.cxx/
+
+# Temp/logs
+*.log
+build_output*.txt
+fulllog.txt
+log.txt
+*.zip
+download.py
+build.ps1
+build2.ps1
